@@ -58,6 +58,16 @@ All crates in the workspace share one version.
   unavailable". Frames are due one period after the previous one rather than one period after
   the previous send finished.
 
+### Fixed
+
+- Stream: a packet of a frame that was already closed (a duplicate, or a resend answer
+  arriving after the frame completed or was given up) no longer opens a second, leaderless frame
+  under the same id, which took a pool buffer and was delivered as `Timeout` 100 ms later. Like
+  Aravis, packets of frames up to 100 ids behind the last frame started are discarded; ids
+  further behind are a restart of the frame counter (rustcamserve#144).
+- Stream: standard (16-bit) frame ids are compared across their wraparound, so a stream keeps
+  going past frame 65535. A duplicate packet of an open frame no longer rewrites its data.
+
 ## [0.2.0] - 2026-10-08
 
 First release of the umbrella crate `aravis-port` and of `aravis-port-device` and

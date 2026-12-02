@@ -12,13 +12,26 @@ const STATUS_LEN: usize = 2;
 const STANDARD_HEADER_LEN: usize = 6;
 const EXTENDED_HEADER_LEN: usize = 18;
 
-/// A frame more than this many ids behind the newest seen is treated as stale and discarded,
-/// matching the reference implementation's late-frame threshold. This is a simplified,
-/// non-wraparound-aware distance check (documented limitation): correct for the lifetime of a
-/// single streaming session well under 2^64 frames, but doesn't special-case 16-bit standard
-/// frame-id wraparound at 65536 frames the way a long-running standard-id stream eventually
-/// would need to.
-const LATE_FRAME_THRESHOLD: u64 = 100;
+/// A packet of a frame that has no open assembly and is up to this many ids behind the last
+/// frame started (inclusive of that frame itself, exclusive of the threshold) belongs to a frame
+/// that was already closed, or one that is hopelessly late: it is discarded, as Aravis does
+/// (`ARV_GV_STREAM_DISCARD_LATE_FRAME_THRESHOLD`). Typical sources are a resend answer arriving
+/// after its frame completed or was force-closed, and a duplicated packet. Opening a frame for
+/// it instead would deliver a second, leaderless buffer under an id already delivered, as a
+/// `Timeout` once `frame_retention` expires (rustcamserve#144). An id further behind than this is
+/// taken as a restart of the device's frame counter and starts a new frame.
+const LATE_FRAME_THRESHOLD: i64 = 100;
+
+/// Signed distance from frame id `from` to `to`: positive when `to` is newer. Standard GVSP
+/// frame ids are 16 bits wide and wrap (65535 → 0/1), so their distance is the wrapping 16-bit
+/// difference read as signed; extended ids are 64 bits and use the 64-bit one.
+fn frame_id_distance(to: u64, from: u64, extended: bool) -> i64 {
+    if extended {
+        to.wrapping_sub(from) as i64
+    } else {
+        i64::from((to as u16).wrapping_sub(from as u16) as i16)
+    }
+}
 
 /// `GevSCPSPacketSize` counts the whole datagram as it appears on the wire, so the IP and UDP
 /// headers come out of the same budget as the GVSP payload — confirmed against the live
@@ -148,6 +161,11 @@ impl FrameAssembly {
 
         let packet_id = header.packet_id() as usize;
         self.ensure_slot(packet_id, now, cfg);
+        if self.slots[packet_id].received {
+            // A duplicate, e.g. both the original and a resent copy arrived: its data is already
+            // in place, and a second copy must not rerun the stride correction or the leader.
+            return;
+        }
 
         match header.content_type() {
             ContentType::Leader => {
@@ -329,7 +347,8 @@ impl FrameAssembly {
 pub struct Reassembler {
     frames: BTreeMap<u64, FrameAssembly>,
     cfg: StreamConfig,
-    newest_seen: u64,
+    /// The id of the frame most recently started (given a buffer), `None` before the first one.
+    last_frame_id: Option<u64>,
 }
 
 impl Reassembler {
@@ -337,12 +356,17 @@ impl Reassembler {
         Self {
             frames: BTreeMap::new(),
             cfg,
-            newest_seen: 0,
+            last_frame_id: None,
         }
     }
 
-    fn is_late(&self, frame_id: u64) -> bool {
-        self.newest_seen > frame_id && self.newest_seen - frame_id > LATE_FRAME_THRESHOLD
+    /// Whether a packet of `frame_id`, which has no open assembly, belongs to a frame already
+    /// closed or too late to start (see [`LATE_FRAME_THRESHOLD`]).
+    fn is_late(&self, frame_id: u64, extended: bool) -> bool {
+        self.last_frame_id.is_some_and(|last| {
+            let distance = frame_id_distance(frame_id, last, extended);
+            distance <= 0 && distance > -LATE_FRAME_THRESHOLD
+        })
     }
 
     /// Feed one parsed GVSP datagram in. Returns any buffers that closed as a direct result
@@ -357,23 +381,25 @@ impl Reassembler {
         now: Instant,
     ) -> Vec<Buffer> {
         let frame_id = header.frame_id();
-        if frame_id > self.newest_seen {
-            self.newest_seen = frame_id;
-        }
-        if self.is_late(frame_id) && !self.frames.contains_key(&frame_id) {
-            return Vec::new();
-        }
 
         if !self.frames.contains_key(&frame_id) {
+            let extended = header.is_extended();
+            if self.is_late(frame_id, extended) {
+                log::debug!(
+                    "discarding a packet of frame {frame_id}: already closed or late (last frame started: {:?})",
+                    self.last_frame_id
+                );
+                return Vec::new();
+            }
             let Some(buffer) = pool.pop_input_buffer() else {
                 return Vec::new(); // buffer-pool underrun: drop this frame's data
             };
-            let extended = header.is_extended();
             let capacity = per_packet_capacity(self.cfg.packet_size, extended);
             self.frames.insert(
                 frame_id,
                 FrameAssembly::new(frame_id, extended, buffer, capacity, now),
             );
+            self.last_frame_id = Some(frame_id);
         }
 
         if let Some(frame) = self.frames.get_mut(&frame_id) {
@@ -1134,6 +1160,203 @@ mod tests {
         assert_eq!(
             closed[0].status,
             aravis_port_core::memory::BufferStatus::MissingPackets
+        );
+    }
+
+    fn ext_header(frame_id: u64, content_type: ContentType, packet_id: u32) -> GvspHeader {
+        GvspHeader::Extended {
+            flags: 0,
+            content_type,
+            frame_id,
+            packet_id,
+        }
+    }
+
+    /// A reassembler fed by hand, with a clock the test advances.
+    struct Rig {
+        reassembler: Reassembler,
+        _user: aravis_port_core::memory::BufferPoolHandle,
+        stream: BufferPoolStreamSide,
+        requester: MockRequester,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new(buffers: usize) -> Self {
+            // Packet sizes chosen so a payload packet carries exactly 4 bytes in either header
+            // mode (20 IP + 8 UDP + 2 status + 6 or 18 header).
+            let (user, stream) = new_buffer_pool(buffers, 64);
+            Self {
+                reassembler: Reassembler::new(StreamConfig {
+                    packet_size: 40,
+                    ..StreamConfig::default()
+                }),
+                _user: user,
+                stream,
+                requester: MockRequester {
+                    requests: Vec::new(),
+                },
+                now: Instant::now(),
+            }
+        }
+
+        fn send(&mut self, header: GvspHeader, payload: &[u8]) -> Vec<Buffer> {
+            self.reassembler.process_packet(
+                GvspStatus::Success,
+                header,
+                payload,
+                &self.stream,
+                &mut self.requester,
+                self.now,
+            )
+        }
+
+        /// Sends a whole frame (leader, payloads "AAAA" and "BBBB", trailer) and returns what
+        /// closed.
+        fn frame(
+            &mut self,
+            make: fn(u64, ContentType, u32) -> GvspHeader,
+            frame_id: u64,
+        ) -> Vec<Buffer> {
+            let mut closed = self.send(make(frame_id, ContentType::Leader, 0), &leader_bytes(true));
+            closed.extend(self.send(make(frame_id, ContentType::Payload, 1), b"AAAA"));
+            closed.extend(self.send(make(frame_id, ContentType::Payload, 2), b"BBBB"));
+            closed.extend(self.send(make(frame_id, ContentType::Trailer, 3), &trailer_bytes()));
+            closed
+        }
+
+        /// Advances the clock past `frame_retention` and returns what aged out.
+        fn age_out(&mut self) -> Vec<Buffer> {
+            self.now += std::time::Duration::from_millis(150);
+            self.reassembler.tick(&mut self.requester, self.now)
+        }
+    }
+
+    fn ids_and_statuses(buffers: &[Buffer]) -> Vec<(u64, BufferStatus)> {
+        buffers.iter().map(|b| (b.frame_id, b.status)).collect()
+    }
+
+    #[test]
+    fn frame_id_distance_wraps_standard_ids_at_16_bits() {
+        assert_eq!(frame_id_distance(5, 3, false), 2);
+        assert_eq!(frame_id_distance(3, 5, false), -2);
+        assert_eq!(frame_id_distance(0, 65535, false), 1);
+        assert_eq!(frame_id_distance(1, 65535, false), 2);
+        assert_eq!(frame_id_distance(65535, 1, false), -2);
+        assert_eq!(frame_id_distance(70_000, 3, true), 69_997);
+        assert_eq!(frame_id_distance(3, 70_000, true), -69_997);
+        assert_eq!(frame_id_distance(0, u64::MAX, true), 1);
+    }
+
+    #[test]
+    fn a_late_duplicate_of_a_closed_frame_is_discarded() {
+        // rustcamserve#144: a resend answer or duplicate arriving after its frame completed
+        // opened a second, leaderless frame under the same id, delivered as Timeout 100 ms later.
+        let mut rig = Rig::new(2);
+        assert_eq!(
+            ids_and_statuses(&rig.frame(header, 1)),
+            [(1, BufferStatus::Success)]
+        );
+
+        assert!(rig
+            .send(header(1, ContentType::Payload, 1), b"AAAA")
+            .is_empty());
+        assert!(rig.age_out().is_empty(), "no second buffer for frame 1");
+        // The duplicate took no buffer from the pool: the second one is still there.
+        assert!(rig.stream.pop_input_buffer().is_some());
+    }
+
+    #[test]
+    fn a_resend_answer_after_a_force_close_is_discarded() {
+        let mut rig = Rig::new(4);
+        // Frame 1 loses packet 1; two newer open frames force it closed as MissingPackets.
+        rig.send(header(1, ContentType::Leader, 0), &leader_bytes(true));
+        rig.send(header(1, ContentType::Payload, 2), b"BBBB");
+        rig.send(header(1, ContentType::Trailer, 3), &trailer_bytes());
+        rig.send(header(2, ContentType::Leader, 0), &leader_bytes(true));
+        let closed = rig.send(header(3, ContentType::Leader, 0), &leader_bytes(true));
+        assert_eq!(
+            ids_and_statuses(&closed),
+            [(1, BufferStatus::MissingPackets)]
+        );
+
+        // The answer to the resend of packet 1 arrives after the frame was given up.
+        assert!(rig
+            .send(header(1, ContentType::Payload, 1), b"AAAA")
+            .is_empty());
+        assert_eq!(
+            ids_and_statuses(&rig.age_out()),
+            [(2, BufferStatus::Timeout), (3, BufferStatus::Timeout)],
+            "only frames 2 and 3 (just leaders) age out, frame 1 is not delivered again"
+        );
+    }
+
+    #[test]
+    fn a_never_seen_frame_behind_the_last_one_is_discarded() {
+        let mut rig = Rig::new(4);
+        rig.frame(header, 5);
+        assert!(rig.frame(header, 3).is_empty());
+        assert!(rig.age_out().is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_packet_does_not_rewrite_an_open_frame() {
+        let mut rig = Rig::new(2);
+        rig.send(header(1, ContentType::Leader, 0), &leader_bytes(true));
+        rig.send(header(1, ContentType::Payload, 1), b"AAAA");
+        rig.send(header(1, ContentType::Payload, 1), b"ZZ");
+        rig.send(header(1, ContentType::Payload, 2), b"BBBB");
+        let closed = rig.send(header(1, ContentType::Trailer, 3), &trailer_bytes());
+        assert_eq!(ids_and_statuses(&closed), [(1, BufferStatus::Success)]);
+        assert_eq!(closed[0].data(), b"AAAABBBB");
+    }
+
+    #[test]
+    fn standard_frame_ids_continue_across_the_16_bit_wrap() {
+        let mut rig = Rig::new(4);
+        assert_eq!(
+            ids_and_statuses(&rig.frame(header, 65535)),
+            [(65535, BufferStatus::Success)]
+        );
+        assert_eq!(
+            ids_and_statuses(&rig.frame(header, 1)),
+            [(1, BufferStatus::Success)]
+        );
+        // A late duplicate of the frame before the wrap is still recognised as closed.
+        assert!(rig
+            .send(header(65535, ContentType::Payload, 1), b"AAAA")
+            .is_empty());
+        assert!(rig.age_out().is_empty());
+    }
+
+    #[test]
+    fn an_id_far_behind_is_a_restart_of_the_frame_counter() {
+        let mut rig = Rig::new(4);
+        rig.frame(header, 500);
+        assert_eq!(
+            ids_and_statuses(&rig.frame(header, 1)),
+            [(1, BufferStatus::Success)]
+        );
+        // And the restarted counter is now the reference: frame 2 starts normally.
+        assert_eq!(
+            ids_and_statuses(&rig.frame(header, 2)),
+            [(2, BufferStatus::Success)]
+        );
+    }
+
+    #[test]
+    fn extended_ids_discard_late_frames_and_accept_restarts() {
+        let mut rig = Rig::new(4);
+        rig.reassembler.cfg.packet_size = 52;
+        assert_eq!(
+            ids_and_statuses(&rig.frame(ext_header, 1_000_000)),
+            [(1_000_000, BufferStatus::Success)]
+        );
+        assert!(rig.frame(ext_header, 999_950).is_empty());
+        assert!(rig.age_out().is_empty());
+        assert_eq!(
+            ids_and_statuses(&rig.frame(ext_header, 1)),
+            [(1, BufferStatus::Success)]
         );
     }
 }
