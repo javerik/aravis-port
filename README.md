@@ -8,7 +8,7 @@ A pure-Rust, zero-`unsafe` port of the GigE Vision (GEV) subset of [Aravis](http
 
 ```toml
 [dependencies]
-aravis-port = "0.2"
+aravis-port = "0.3"
 ```
 
 The minimum supported Rust version is 1.82. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).

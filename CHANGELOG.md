@@ -7,6 +7,11 @@ All crates in the workspace share one version.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
+Streaming fixes for late, duplicate and resent packets (rustcamserve#144, rustcamserve#148),
+stream statistics, and the fake camera as a networked device with vendor GenICam XML.
+
 ### Added
 
 - Stream statistics: `StreamHandle::statistics()` (on `aravis_port::StreamHandle` and
@@ -60,8 +65,10 @@ All crates in the workspace share one version.
 
 ### Changed
 
-- GenICam parsing rejects a document with an unclosed element instead of accepting it.
-
+- **Breaking:** `FakeCameraConfig` has new public fields (`sensor_width`, `sensor_height`,
+  `gvcp_bind`, `gvsp_source_ip`, `discovery_netmask`, `pace_from_frame_rate`, `resend_history`,
+  `genicam_xml`), so a struct literal without `..Default::default()` no longer compiles.
+- **Breaking:** GenICam parsing rejects a document with an unclosed element instead of accepting it.
 - Fake camera: resends replay the last `resend_history` (default 16) frames as sent, instead of
   regenerating the pattern from the current registers. Older frames are answered with "packet
   unavailable". Frames are due one period after the previous one rather than one period after
@@ -135,6 +142,7 @@ First release of the umbrella crate `aravis-port` and of `aravis-port-device` an
 Initial release of `aravis-port-core`, `aravis-port-genicam`, `aravis-port-stream`,
 `aravis-port-memory` and `aravis-port-net`.
 
-[Unreleased]: https://github.com/javerik/aravis-port/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/javerik/aravis-port/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/javerik/aravis-port/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/javerik/aravis-port/compare/7293f66...v0.2.0
 [0.1.0]: https://github.com/javerik/aravis-port/commit/7293f66
