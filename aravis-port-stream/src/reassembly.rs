@@ -137,6 +137,39 @@ impl FrameAssembly {
         self.last_valid_contiguous = i as i64 - 1;
     }
 
+    /// What an incomplete frame got and missed, for the debug log when it is closed.
+    fn describe_gaps(&self) -> String {
+        let mut missing = Vec::new();
+        let mut i = 0;
+        while i < self.slots.len() {
+            if self.slots[i].received {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < self.slots.len() && !self.slots[i].received {
+                i += 1;
+            }
+            missing.push(if i - 1 == start {
+                format!("{start}")
+            } else {
+                format!("{start}-{}", i - 1)
+            });
+        }
+        format!(
+            "leader {}, trailer {}, highest packet {}, missing [{}], resend requests for {} packet(s){}",
+            if self.slots.first().is_some_and(|s| s.received) { "yes" } else { "no" },
+            match self.trailer_packet_id {
+                Some(t) => format!("at {t}"),
+                None => "no".to_string(),
+            },
+            self.slots.len() as i64 - 1,
+            missing.join(", "),
+            self.resend_requests_sent,
+            if self.disable_resend { ", resends disabled (error packet)" } else { "" },
+        )
+    }
+
     fn is_complete(&self) -> bool {
         match self.trailer_packet_id {
             Some(t) => self.last_valid_contiguous >= t as i64,
@@ -375,6 +408,8 @@ pub struct Reassembler {
     /// The id of the frame most recently started (given a buffer), `None` before the first one.
     last_frame_id: Option<u64>,
     stats: Arc<StatsCounters>,
+    /// When every open frame was last checked for overdue packets (see [`Self::sweep_missing`]).
+    last_sweep: Option<Instant>,
 }
 
 impl Reassembler {
@@ -384,6 +419,7 @@ impl Reassembler {
             cfg,
             last_frame_id: None,
             stats: Arc::default(),
+            last_sweep: None,
         }
     }
 
@@ -425,7 +461,10 @@ impl Reassembler {
             let extended = header.is_extended();
             if self.is_late(frame_id, extended) {
                 log::debug!(
-                    "discarding a packet of frame {frame_id}: already closed or late (last frame started: {:?})",
+                    "discarding packet {} ({:?}, {:?}) of frame {frame_id}: already closed or late (last frame started: {:?})",
+                    header.packet_id(),
+                    header.content_type(),
+                    status,
                     self.last_frame_id
                 );
                 bump(&self.stats.packets_late);
@@ -451,19 +490,34 @@ impl Reassembler {
             frame.ingest(status, &header, payload, now, &self.cfg, &self.stats);
             frame.missing_check(frame_id, requester, &self.cfg, now, &self.stats);
         }
+        if self
+            .last_sweep
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.cfg.initial_packet_timeout)
+        {
+            self.sweep_missing(requester, now);
+        }
 
         self.close_ready_frames(now)
+    }
+
+    /// Checks every open frame for overdue packets and requests them. A frame's own packets only
+    /// check that frame, so a gap shortly before its trailer, not yet overdue when the trailer
+    /// arrives, would otherwise never be requested while packets of newer frames keep the socket
+    /// busy (the receiver only calls [`Self::tick`] after an idle poll). The frame then sat out
+    /// `frame_retention` and closed as `MissingPackets` (seen on the AT C7 at ~296 MiB/s,
+    /// rustcamserve#148). Called from [`Self::process_packet`] at most once per
+    /// `initial_packet_timeout`, and from [`Self::tick`].
+    fn sweep_missing(&mut self, requester: &mut dyn ResendRequester, now: Instant) {
+        self.last_sweep = Some(now);
+        for (&id, frame) in self.frames.iter_mut() {
+            frame.missing_check(id, requester, &self.cfg, now, &self.stats);
+        }
     }
 
     /// Age out stalled frames even without new packet arrivals; call periodically (e.g. on a
     /// receive-timeout tick).
     pub fn tick(&mut self, requester: &mut dyn ResendRequester, now: Instant) -> Vec<Buffer> {
-        let ids: Vec<u64> = self.frames.keys().copied().collect();
-        for id in ids {
-            if let Some(frame) = self.frames.get_mut(&id) {
-                frame.missing_check(id, requester, &self.cfg, now, &self.stats);
-            }
-        }
+        self.sweep_missing(requester, now);
         self.close_ready_frames(now)
     }
 
@@ -474,7 +528,7 @@ impl Reassembler {
             let frame = self.frames.get(&id).unwrap();
             let newer_count = ids.len() - 1 - rank;
             if frame.is_complete() {
-                to_close.push((id, BufferStatus::Success));
+                to_close.push((id, BufferStatus::Success, ""));
             } else if now.saturating_duration_since(frame.last_packet_time)
                 >= self.cfg.frame_retention
             {
@@ -486,15 +540,21 @@ impl Reassembler {
                 } else {
                     BufferStatus::MissingPackets
                 };
-                to_close.push((id, status));
+                to_close.push((id, status, "frame retention expired"));
             } else if newer_count >= 2 {
-                to_close.push((id, BufferStatus::MissingPackets));
+                to_close.push((id, BufferStatus::MissingPackets, "two newer frames open"));
             }
         }
 
         let mut closed = Vec::with_capacity(to_close.len());
-        for (id, status) in to_close {
+        for (id, status, reason) in to_close {
             if let Some(mut frame) = self.frames.remove(&id) {
+                if status != BufferStatus::Success {
+                    log::debug!(
+                        "closing frame {id} as {status:?} ({reason}): {}",
+                        frame.describe_gaps()
+                    );
+                }
                 frame.buffer.status = if frame.size_mismatch {
                     BufferStatus::SizeMismatch
                 } else {
@@ -1478,5 +1538,38 @@ mod tests {
         );
         assert_eq!(stats.frames_delivered(), 2);
         assert_eq!(stats.frames_failed(), 1);
+    }
+
+    #[test]
+    fn a_gap_before_the_trailer_is_requested_while_newer_frames_arrive() {
+        // rustcamserve#148: packet 2 of frame 1 is lost, the trailer follows before the gap is
+        // overdue, and from then on only frame 2's packets arrive. The gap must still be
+        // requested once overdue, not wait out frame_retention as MissingPackets.
+        let mut rig = Rig::new(4);
+        rig.send(header(1, ContentType::Leader, 0), &leader_bytes(true));
+        rig.send(header(1, ContentType::Payload, 1), b"AAAA");
+        rig.send(header(1, ContentType::Payload, 3), b"CCCC");
+        rig.send(header(1, ContentType::Trailer, 4), &trailer_bytes());
+        assert!(rig.requester.requests.is_empty(), "not overdue yet");
+
+        rig.now += std::time::Duration::from_millis(2);
+        rig.send(header(2, ContentType::Leader, 0), &leader_bytes(true));
+        assert!(
+            matches!(
+                rig.requester.requests.as_slice(),
+                [PacketResend::Standard {
+                    frame_id: 1,
+                    first_block: 2,
+                    last_block: 2
+                }]
+            ),
+            "{:?}",
+            rig.requester.requests
+        );
+
+        // The resend answer completes frame 1.
+        let closed = rig.send(header(1, ContentType::Payload, 2), b"BBBB");
+        assert_eq!(ids_and_statuses(&closed), [(1, BufferStatus::Success)]);
+        assert_eq!(closed[0].data(), b"AAAABBBBCCCC");
     }
 }

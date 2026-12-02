@@ -69,6 +69,13 @@ All crates in the workspace share one version.
 
 ### Fixed
 
+- Stream: a gap shortly before a frame's trailer is now requested once it is overdue even while
+  only newer frames' packets arrive. Open frames were checked for overdue packets only when one
+  of their own packets arrived or the socket had been idle for 5 ms, so such a gap sat out
+  `frame_retention` and the frame closed as `MissingPackets` (about 1 in 1300 frames on an AT
+  C7 at ~296 MiB/s). All open frames are now checked at most once per `initial_packet_timeout`.
+  A `debug!` line describes every frame closed incomplete (rustcamserve#148).
+
 - Stream: a packet of a frame that was already closed (a duplicate, or a resend answer
   arriving after the frame completed or was given up) no longer opens a second, leaderless frame
   under the same id, which took a pool buffer and was delivered as `Timeout` 100 ms later. Like
