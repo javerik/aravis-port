@@ -9,6 +9,15 @@ All crates in the workspace share one version.
 
 ### Added
 
+- Stream statistics: `StreamHandle::statistics()` (on `aravis_port::StreamHandle` and
+  `aravis_port_stream::StreamHandle`) returns a `StreamStatistics` snapshot of the counters since
+  the stream started: frames per outcome, frames started without their leader, packets received,
+  discarded as late, duplicate, with an error status, dropped for lack of a buffer, malformed or
+  filled by a resend, and resend requests sent and packets requested. They tell network loss
+  from receiver-side loss (rustcamserve#146).
+- Example `stream_stats`: streams a live camera for a fixed time with the channel API and prints
+  frames, fps, MiB/s, incomplete frames by status, lost ids, out-of-order deliveries and the
+  statistics.
 - Fake camera: `FakeCamera::set_unresponsive` takes the camera off the network and back: GVCP
   requests (discovery included) go unanswered and no stream packet is sent meanwhile.
 - `Camera::connect_addr_with_config` connects with explicit GVCP retry/timeout and heartbeat

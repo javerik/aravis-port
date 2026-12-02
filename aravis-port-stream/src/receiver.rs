@@ -1,5 +1,5 @@
 use std::net::UdpSocket;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use aravis_port_core::memory::{Buffer, BufferPoolStreamSide};
 
 use crate::config::StreamConfig;
 use crate::reassembly::Reassembler;
+use crate::stats::{bump, StatsCounters, StreamStatistics};
 use crate::ResendRequester;
 
 /// Invoked synchronously on the receiver thread for every completed frame, in addition to (not
@@ -22,9 +23,16 @@ const MAX_DATAGRAM_SIZE: usize = 65536;
 pub struct StreamHandle {
     stop_tx: Option<mpsc::Sender<()>>,
     join: Option<JoinHandle<()>>,
+    stats: Arc<StatsCounters>,
 }
 
 impl StreamHandle {
+    /// The stream's counters since it started (see [`StreamStatistics`]). Cheap; may be called
+    /// while the stream runs.
+    pub fn statistics(&self) -> StreamStatistics {
+        self.stats.snapshot()
+    }
+
     pub fn stop(mut self) {
         self.stop_inner();
     }
@@ -56,9 +64,11 @@ pub fn spawn(
 ) -> std::io::Result<StreamHandle> {
     socket.set_read_timeout(Some(RECEIVE_POLL_TIMEOUT))?;
     let (stop_tx, stop_rx) = mpsc::channel();
+    let mut reassembler = Reassembler::new(cfg);
+    let stats = reassembler.counters();
+    let thread_stats = Arc::clone(&stats);
 
     let join = thread::spawn(move || {
-        let mut reassembler = Reassembler::new(cfg);
         let mut buf = [0u8; MAX_DATAGRAM_SIZE];
         loop {
             if stop_rx.try_recv().is_ok() {
@@ -74,7 +84,10 @@ pub fn spawn(
                         requester.as_mut(),
                         Instant::now(),
                     ),
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        bump(&thread_stats.packets_malformed);
+                        Vec::new()
+                    }
                 },
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -96,5 +109,6 @@ pub fn spawn(
     Ok(StreamHandle {
         stop_tx: Some(stop_tx),
         join: Some(join),
+        stats,
     })
 }

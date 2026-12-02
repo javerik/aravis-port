@@ -65,9 +65,17 @@ fn frames_complete_successfully_despite_packet_loss_via_resend() {
 
     let mut successes = 0;
     let mut total = 0;
+    let mut ids = std::collections::HashSet::new();
     for _ in 0..15 {
         if let Some(buf) = pool_user.timeout_pop_buffer(Duration::from_secs(3)) {
             total += 1;
+            // rustcamserve#144: a resend answer arriving after its frame closed once delivered
+            // the frame a second time, leaderless, as Timeout.
+            assert!(
+                ids.insert(buf.frame_id),
+                "frame {} delivered twice",
+                buf.frame_id
+            );
             if buf.status == BufferStatus::Success {
                 successes += 1;
                 assert_eq!(buf.data().len(), 256 * 256);
@@ -76,7 +84,23 @@ fn frames_complete_successfully_despite_packet_loss_via_resend() {
         }
     }
 
+    let stats = handle.statistics();
     handle.stop();
+    // The counters agree with what came out (frames may still be queued, never fewer).
+    assert!(
+        stats.frames_delivered() >= total as u64,
+        "{stats:?} vs {total} popped"
+    );
+    assert!(
+        stats.frames_completed >= successes as u64,
+        "{stats:?} vs {successes} complete"
+    );
+    assert!(
+        stats.resend_requests > 0,
+        "no resend requested under loss: {stats:?}"
+    );
+    assert!(stats.packets_resent > 0, "no resend answered: {stats:?}");
+    assert!(stats.packets_received > 0);
     assert!(
         total >= 10,
         "expected at least 10 frame outcomes, got {total}"

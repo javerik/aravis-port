@@ -307,7 +307,7 @@ impl Camera {
             }
         });
         Ok(StreamHandle {
-            _stream: stream_handle,
+            stream: stream_handle,
             delivery_stop: Some(stop_tx),
             delivery_join: Some(join),
         })
@@ -330,7 +330,7 @@ impl Camera {
         let (pool_user, stream_handle) = self.open_stream(cfg)?;
         Ok((
             StreamHandle {
-                _stream: stream_handle,
+                stream: stream_handle,
                 delivery_stop: None,
                 delivery_join: None,
             },
@@ -350,9 +350,17 @@ impl Camera {
 /// receiver thread (and, for [`Camera::start_stream`]/[`Camera::start_stream_with_config`], the
 /// delivery thread).
 pub struct StreamHandle {
-    _stream: aravis_port_stream::StreamHandle,
+    stream: aravis_port_stream::StreamHandle,
     delivery_stop: Option<mpsc::Sender<()>>,
     delivery_join: Option<JoinHandle<()>>,
+}
+
+impl StreamHandle {
+    /// The stream's counters since it started: frames per outcome, packets received, discarded
+    /// and resent, resend requests. See [`aravis_port_stream::StreamStatistics`].
+    pub fn statistics(&self) -> aravis_port_stream::StreamStatistics {
+        self.stream.statistics()
+    }
 }
 
 impl Drop for StreamHandle {
@@ -363,7 +371,7 @@ impl Drop for StreamHandle {
         if let Some(join) = self.delivery_join.take() {
             let _ = join.join();
         }
-        // `_stream` (aravis_port_stream::StreamHandle) stops itself in its own `Drop`.
+        // `stream` (aravis_port_stream::StreamHandle) stops itself in its own `Drop`.
     }
 }
 

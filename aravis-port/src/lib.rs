@@ -40,7 +40,7 @@ pub use aravis_port_core::memory::{new_buffer_pool, BufferPoolHandle, BufferPool
 pub use aravis_port_core::{Error, Result};
 pub use aravis_port_device::net::DiscoveredDevice;
 pub use aravis_port_device::{Device, DeviceConfig, FeatureValue};
-pub use aravis_port_stream::StreamConfig;
+pub use aravis_port_stream::{StreamConfig, StreamStatistics};
 
 pub use camera::{Camera, PacketSizeOutcome, PacketSizeSearch, StreamHandle};
 
@@ -58,5 +58,7 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
 /// Re-exports covering the common case: `use aravis_port::prelude::*;`.
 pub mod prelude {
     pub use crate::memory::{Buffer, BufferStatus};
-    pub use crate::{discover, Camera, Error, Result, StreamConfig, StreamHandle};
+    pub use crate::{
+        discover, Camera, Error, Result, StreamConfig, StreamHandle, StreamStatistics,
+    };
 }

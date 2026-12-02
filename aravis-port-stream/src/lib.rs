@@ -9,10 +9,12 @@
 mod config;
 mod reassembly;
 mod receiver;
+mod stats;
 
 pub use aravis_port_core::gvcp::PacketResend;
 pub use config::StreamConfig;
 pub use receiver::{spawn, FrameCallback, StreamHandle};
+pub use stats::StreamStatistics;
 
 /// The only outbound hook this crate needs: requesting a packet resend over the control channel.
 pub trait ResendRequester: Send {

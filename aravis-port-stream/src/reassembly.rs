@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use aravis_port_core::gvcp::PacketResend;
@@ -6,6 +7,7 @@ use aravis_port_core::gvsp::{ContentType, GvspHeader, GvspStatus, LeaderPayload,
 use aravis_port_core::memory::{Buffer, BufferPoolStreamSide, BufferStatus, PayloadType};
 
 use crate::config::StreamConfig;
+use crate::stats::{add, bump, StatsCounters};
 use crate::ResendRequester;
 
 const STATUS_LEN: usize = 2;
@@ -55,6 +57,8 @@ fn per_packet_capacity(packet_size: u16, extended: bool) -> usize {
 
 struct PacketSlot {
     received: bool,
+    /// A resend was requested for this packet (for [`crate::StreamStatistics::packets_resent`]).
+    requested: bool,
     deadline: Instant,
 }
 
@@ -119,6 +123,7 @@ impl FrameAssembly {
         while self.slots.len() <= packet_id {
             self.slots.push(PacketSlot {
                 received: false,
+                requested: false,
                 deadline: now + cfg.initial_packet_timeout,
             });
         }
@@ -146,9 +151,11 @@ impl FrameAssembly {
         payload: &[u8],
         now: Instant,
         cfg: &StreamConfig,
+        stats: &StatsCounters,
     ) {
         self.last_packet_time = now;
         if status.is_error() {
+            bump(&stats.packets_error);
             // Typically a resend answered with "packet unavailable" (already evicted from the
             // device's send buffer): requesting it again would never succeed, so stop trying for
             // this frame. Such a packet carries no data, so it must not fill its slot either —
@@ -164,7 +171,11 @@ impl FrameAssembly {
         if self.slots[packet_id].received {
             // A duplicate, e.g. both the original and a resent copy arrived: its data is already
             // in place, and a second copy must not rerun the stride correction or the leader.
+            bump(&stats.packets_duplicate);
             return;
+        }
+        if self.slots[packet_id].requested {
+            bump(&stats.packets_resent);
         }
 
         match header.content_type() {
@@ -276,6 +287,7 @@ impl FrameAssembly {
         requester: &mut dyn ResendRequester,
         cfg: &StreamConfig,
         now: Instant,
+        stats: &StatsCounters,
     ) {
         if self.disable_resend {
             return;
@@ -297,12 +309,21 @@ impl FrameAssembly {
             if missing {
                 run_start.get_or_insert(i);
             } else if let Some(rs) = run_start.take() {
-                self.request_resend_run(frame_id, rs, i - 1, requester, cfg, cap, now);
+                self.request_resend_run(frame_id, rs, i - 1, requester, cfg, cap, now, stats);
             }
             i += 1;
         }
         if let Some(rs) = run_start {
-            self.request_resend_run(frame_id, rs, self.slots.len() - 1, requester, cfg, cap, now);
+            self.request_resend_run(
+                frame_id,
+                rs,
+                self.slots.len() - 1,
+                requester,
+                cfg,
+                cap,
+                now,
+                stats,
+            );
         }
     }
 
@@ -316,6 +337,7 @@ impl FrameAssembly {
         cfg: &StreamConfig,
         cap: usize,
         now: Instant,
+        stats: &StatsCounters,
     ) {
         if self.resend_requests_sent >= cap {
             return;
@@ -334,9 +356,12 @@ impl FrameAssembly {
             }
         };
         requester.request_resend(resend);
+        bump(&stats.resend_requests);
+        add(&stats.resend_packets_requested, (last - first + 1) as u64);
         let new_deadline = now + cfg.packet_timeout;
         for slot in &mut self.slots[first..=last] {
             slot.deadline = new_deadline;
+            slot.requested = true;
         }
         self.resend_requests_sent += last - first + 1;
     }
@@ -349,6 +374,7 @@ pub struct Reassembler {
     cfg: StreamConfig,
     /// The id of the frame most recently started (given a buffer), `None` before the first one.
     last_frame_id: Option<u64>,
+    stats: Arc<StatsCounters>,
 }
 
 impl Reassembler {
@@ -357,7 +383,19 @@ impl Reassembler {
             frames: BTreeMap::new(),
             cfg,
             last_frame_id: None,
+            stats: Arc::default(),
         }
+    }
+
+    /// The live counters, to share with whoever reads the statistics while this runs.
+    pub(crate) fn counters(&self) -> Arc<StatsCounters> {
+        Arc::clone(&self.stats)
+    }
+
+    /// A snapshot of the counters.
+    #[cfg(test)]
+    fn statistics(&self) -> crate::StreamStatistics {
+        self.stats.snapshot()
     }
 
     /// Whether a packet of `frame_id`, which has no open assembly, belongs to a frame already
@@ -381,6 +419,7 @@ impl Reassembler {
         now: Instant,
     ) -> Vec<Buffer> {
         let frame_id = header.frame_id();
+        bump(&self.stats.packets_received);
 
         if !self.frames.contains_key(&frame_id) {
             let extended = header.is_extended();
@@ -389,11 +428,17 @@ impl Reassembler {
                     "discarding a packet of frame {frame_id}: already closed or late (last frame started: {:?})",
                     self.last_frame_id
                 );
+                bump(&self.stats.packets_late);
                 return Vec::new();
             }
             let Some(buffer) = pool.pop_input_buffer() else {
-                return Vec::new(); // buffer-pool underrun: drop this frame's data
+                // Buffer-pool underrun: drop this frame's data.
+                bump(&self.stats.packets_without_buffer);
+                return Vec::new();
             };
+            if header.content_type() != ContentType::Leader {
+                bump(&self.stats.frames_without_leader);
+            }
             let capacity = per_packet_capacity(self.cfg.packet_size, extended);
             self.frames.insert(
                 frame_id,
@@ -403,8 +448,8 @@ impl Reassembler {
         }
 
         if let Some(frame) = self.frames.get_mut(&frame_id) {
-            frame.ingest(status, &header, payload, now, &self.cfg);
-            frame.missing_check(frame_id, requester, &self.cfg, now);
+            frame.ingest(status, &header, payload, now, &self.cfg, &self.stats);
+            frame.missing_check(frame_id, requester, &self.cfg, now, &self.stats);
         }
 
         self.close_ready_frames(now)
@@ -416,7 +461,7 @@ impl Reassembler {
         let ids: Vec<u64> = self.frames.keys().copied().collect();
         for id in ids {
             if let Some(frame) = self.frames.get_mut(&id) {
-                frame.missing_check(id, requester, &self.cfg, now);
+                frame.missing_check(id, requester, &self.cfg, now, &self.stats);
             }
         }
         self.close_ready_frames(now)
@@ -455,6 +500,12 @@ impl Reassembler {
                 } else {
                     status
                 };
+                bump(match frame.buffer.status {
+                    BufferStatus::Success => &self.stats.frames_completed,
+                    BufferStatus::Timeout => &self.stats.frames_timeout,
+                    BufferStatus::SizeMismatch => &self.stats.frames_size_mismatch,
+                    _ => &self.stats.frames_missing_packets,
+                });
                 closed.push(frame.buffer);
             }
         }
@@ -465,6 +516,7 @@ impl Reassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stats::StreamStatistics;
     use aravis_port_core::gvsp::{ContentType, GvspHeader, GvspStatus, ImageInfos, PayloadKind};
     use aravis_port_core::memory::new_buffer_pool;
     use aravis_port_core::memory::PayloadType;
@@ -1358,5 +1410,73 @@ mod tests {
             ids_and_statuses(&rig.frame(ext_header, 1)),
             [(1, BufferStatus::Success)]
         );
+    }
+
+    #[test]
+    fn statistics_count_outcomes_discards_and_underruns() {
+        let mut rig = Rig::new(2);
+        rig.frame(header, 1);
+        rig.send(header(1, ContentType::Payload, 1), b"AAAA"); // late: frame 1 is closed
+        rig.send(header(2, ContentType::Leader, 0), &leader_bytes(true));
+        rig.send(header(2, ContentType::Payload, 1), b"AAAA");
+        rig.send(header(2, ContentType::Payload, 1), b"AAAA"); // duplicate
+        rig.send(header(3, ContentType::Leader, 0), &leader_bytes(true)); // no buffer left
+        rig.age_out(); // frame 2 closes as MissingPackets
+
+        assert_eq!(
+            rig.reassembler.statistics(),
+            StreamStatistics {
+                frames_completed: 1,
+                frames_missing_packets: 1,
+                packets_received: 9,
+                packets_late: 1,
+                packets_duplicate: 1,
+                packets_without_buffer: 1,
+                ..StreamStatistics::default()
+            }
+        );
+    }
+
+    #[test]
+    fn statistics_count_resends_error_packets_and_leaderless_frames() {
+        let mut rig = Rig::new(4);
+        rig.reassembler.cfg.initial_packet_timeout = std::time::Duration::ZERO;
+        rig.send(header(1, ContentType::Leader, 0), &leader_bytes(true));
+        rig.send(header(1, ContentType::Payload, 2), b"BBBB");
+        rig.now += std::time::Duration::from_millis(1);
+        rig.send(header(1, ContentType::Trailer, 3), &trailer_bytes()); // requests packet 1
+        let closed = rig.send(header(1, ContentType::Payload, 1), b"AAAA");
+        assert_eq!(ids_and_statuses(&closed), [(1, BufferStatus::Success)]);
+
+        rig.send(header(2, ContentType::Payload, 1), b"AAAA"); // starts without its leader
+        rig.reassembler.process_packet(
+            GvspStatus::Error(0x800c),
+            header(2, ContentType::Payload, 2),
+            &[],
+            &rig.stream,
+            &mut rig.requester,
+            rig.now,
+        );
+        rig.age_out(); // frame 2 never got its leader: Timeout
+
+        let stats = rig.reassembler.statistics();
+        assert_eq!(
+            stats,
+            StreamStatistics {
+                frames_completed: 1,
+                frames_timeout: 1,
+                frames_without_leader: 1,
+                packets_received: 6,
+                packets_error: 1,
+                packets_resent: 1,
+                // Frame 1's packet 1 only: frame 2's error packet stops its resends before its
+                // leader is overdue.
+                resend_requests: 1,
+                resend_packets_requested: 1,
+                ..StreamStatistics::default()
+            }
+        );
+        assert_eq!(stats.frames_delivered(), 2);
+        assert_eq!(stats.frames_failed(), 1);
     }
 }
