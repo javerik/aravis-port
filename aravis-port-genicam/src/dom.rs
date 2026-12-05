@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::reader::Reader;
+use quick_xml::XmlVersion;
 
 use crate::error::GenIcamError;
 
@@ -52,30 +54,29 @@ pub fn parse(xml: &str) -> Result<XmlDom, GenIcamError> {
 
 /// [`parse`], with the byte offset where an error was found.
 pub fn parse_located(xml: &str) -> Result<XmlDom, (GenIcamError, Option<usize>)> {
-    // With `trim_text` the position before an event can still be on the whitespace in front of
-    // the tag, so element offsets are moved forward to their `<`.
+    // The position before an event can still be on the whitespace in front of the tag (it was
+    // part of the previous text event), so element offsets are moved forward to their `<`.
     let tag_start = |pos: u64| {
         let pos = pos as usize;
         xml.get(pos..)
             .and_then(|rest| rest.find('<'))
             .map_or(pos, |i| pos + i)
     };
+    // No `trim_text`: quick-xml reports `&lt;` etc. as separate `GeneralRef` events and would
+    // trim every text piece between them, losing the spaces in `A &lt; B`. Each element's text
+    // is trimmed once, when it closes.
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut elements: Vec<XmlElement> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     let mut buf = Vec::new();
 
-    fn parse_attrs(
-        e: &quick_xml::events::BytesStart,
-        reader: &Reader<&[u8]>,
-    ) -> HashMap<String, String> {
+    fn parse_attrs(e: &quick_xml::events::BytesStart) -> HashMap<String, String> {
         let mut attrs = HashMap::new();
         for attr in e.attributes().flatten() {
-            let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+            let key = attr.key.as_ref().to_string();
             let value = attr
-                .decode_and_unescape_value(reader.decoder())
+                .normalized_value(XmlVersion::Implicit1_0)
                 .map(|v| v.into_owned())
                 .unwrap_or_default();
             attrs.insert(key, value);
@@ -83,12 +84,30 @@ pub fn parse_located(xml: &str) -> Result<XmlDom, (GenIcamError, Option<usize>)>
         attrs
     }
 
+    /// The text a character reference (`&#60;`, `&#x3C;`) or predefined entity (`&lt;`)
+    /// stands for. GenICam XML declares no DTD, so any other entity is an error.
+    fn resolve_ref(r: &BytesRef) -> Result<String, GenIcamError> {
+        if r.is_char_ref() {
+            return match r.resolve_char_ref() {
+                Ok(Some(c)) => Ok(c.to_string()),
+                Ok(None) | Err(_) => Err(GenIcamError::Xml(format!(
+                    "invalid character reference &{};",
+                    r.xml10_content()
+                ))),
+            };
+        }
+        let name = r.xml10_content();
+        resolve_xml_entity(&name)
+            .map(str::to_string)
+            .ok_or_else(|| GenIcamError::Xml(format!("unknown entity &{name};")))
+    }
+
     loop {
         let before = reader.buffer_position();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let attrs = parse_attrs(&e, &reader);
+                let tag = e.name().as_ref().to_string();
+                let attrs = parse_attrs(&e);
                 let idx = elements.len();
                 elements.push(XmlElement {
                     tag,
@@ -103,8 +122,8 @@ pub fn parse_located(xml: &str) -> Result<XmlDom, (GenIcamError, Option<usize>)>
                 stack.push(idx);
             }
             Ok(Event::Empty(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let attrs = parse_attrs(&e, &reader);
+                let tag = e.name().as_ref().to_string();
+                let attrs = parse_attrs(&e);
                 let idx = elements.len();
                 elements.push(XmlElement {
                     tag,
@@ -118,12 +137,23 @@ pub fn parse_located(xml: &str) -> Result<XmlDom, (GenIcamError, Option<usize>)>
                 }
             }
             Ok(Event::End(_)) => {
-                stack.pop();
+                if let Some(top) = stack.pop() {
+                    let text = &mut elements[top].text;
+                    let trimmed = text.trim();
+                    if trimmed.len() != text.len() {
+                        *text = trimmed.to_string();
+                    }
+                }
             }
             Ok(Event::Text(t)) => {
                 if let Some(&top) = stack.last() {
-                    let text = t.unescape().unwrap_or_default();
-                    elements[top].text.push_str(text.as_ref());
+                    elements[top].text.push_str(&t.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let resolved = resolve_ref(&r).map_err(|e| (e, Some(tag_start(before))))?;
+                if let Some(&top) = stack.last() {
+                    elements[top].text.push_str(&resolved);
                 }
             }
             Ok(Event::Eof) => break,
@@ -202,5 +232,58 @@ mod tests {
         let (e, at) = parse_located(xml).unwrap_err();
         assert!(e.to_string().contains("<Open>"), "{e}");
         assert_eq!(at, Some(xml.find("<Open>").unwrap()));
+    }
+
+    #[test]
+    fn predefined_entities_in_text_are_resolved() {
+        let dom = parse("<F><Formula>(A &lt; B) &amp;&amp; (C &gt;= D)</Formula></F>").unwrap();
+        let formula = dom.child(dom.root, "Formula").unwrap();
+        assert_eq!(dom.get(formula).text, "(A < B) && (C >= D)");
+
+        let dom = parse("<R><S>&quot;x&quot; &apos;y&apos;</S></R>").unwrap();
+        let s = dom.child(dom.root, "S").unwrap();
+        assert_eq!(dom.get(s).text, r#""x" 'y'"#);
+    }
+
+    #[test]
+    fn whitespace_next_to_an_entity_is_kept_and_text_is_trimmed() {
+        let dom = parse("<R>\n  <D>\n    Foo &amp; bar  \n  </D>\n</R>").unwrap();
+        let d = dom.child(dom.root, "D").unwrap();
+        assert_eq!(dom.get(d).text, "Foo & bar");
+        assert_eq!(
+            dom.get(dom.root).text,
+            "",
+            "whitespace between children is dropped"
+        );
+    }
+
+    #[test]
+    fn character_references_are_resolved() {
+        let dom = parse("<R><F>A &#60; B &#x3E; C</F></R>").unwrap();
+        let f = dom.child(dom.root, "F").unwrap();
+        assert_eq!(dom.get(f).text, "A < B > C");
+    }
+
+    #[test]
+    fn entities_in_attributes_are_resolved() {
+        let dom = parse(r#"<R><N Name="a&amp;b" Tip="&lt;&#65;&gt;"/></R>"#).unwrap();
+        let n = dom.get(dom.child(dom.root, "N").unwrap());
+        assert_eq!(n.attrs.get("Name").unwrap(), "a&b");
+        assert_eq!(n.attrs.get("Tip").unwrap(), "<A>");
+    }
+
+    #[test]
+    fn unknown_entity_is_an_error_not_a_panic() {
+        let xml = "<R><F>A &nbsp; B</F></R>";
+        let (e, at) = parse_located(xml).unwrap_err();
+        assert!(e.to_string().contains("nbsp"), "{e}");
+        assert!(at.is_some());
+    }
+
+    #[test]
+    fn invalid_character_reference_is_an_error_not_a_panic() {
+        assert!(parse("<R><F>&#xZZ;</F></R>").is_err());
+        assert!(parse("<R><F>&#0;</F></R>").is_err());
+        assert!(parse("<R><F>&#99999999999;</F></R>").is_err());
     }
 }

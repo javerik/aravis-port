@@ -11,7 +11,7 @@ A pure-Rust, zero-`unsafe` port of the GigE Vision (GEV) subset of [Aravis](http
 aravis-port = "0.3"
 ```
 
-The minimum supported Rust version is 1.82. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
+The minimum supported Rust version is 1.86. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ```rust
 use aravis_port::prelude::*;

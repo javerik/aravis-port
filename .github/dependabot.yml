@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # `dtolnay/rust-toolchain@<version>` in the msrv job is the MSRV pin, not an action version:
+      # it moves with `rust-version` in Cargo.toml, never on its own.
+      - dependency-name: dtolnay/rust-toolchain
   - package-ecosystem: cargo
     directory: /
     schedule:

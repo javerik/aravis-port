@@ -13,5 +13,4 @@ description = "In-process GVCP/GVSP simulator used for aravis-port CI tests"
 [dependencies]
 aravis-port-core.workspace = true
 aravis-port-genicam.workspace = true
-rand.workspace = true
 log.workspace = true

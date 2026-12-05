@@ -2,10 +2,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A simple, deterministic-given-a-seed Bernoulli packet-drop injector: each call independently
 /// drops with probability `ratio`, used to drive resend-logic tests against the fake camera.
-/// Uses a tiny xorshift PRNG (not `rand`, to avoid a mutex/thread-safety wrapper around
-/// `rand::thread_rng` for what's a single atomically-updated `u64` of state) rather than
-/// depending on external randomness quality — this only needs to be "spread out enough" to
-/// exercise resend logic, not cryptographically sound.
+/// Uses a tiny xorshift PRNG kept in a single atomically-updated `u64` instead of an external
+/// RNG crate: this only needs to be "spread out enough" to exercise resend logic, not
+/// cryptographically sound.
 pub struct LossInjector {
     ratio: f64,
     state: AtomicU64,

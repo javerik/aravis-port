@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.86"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/javerik/aravis-port"
 readme = "README.md"
@@ -25,11 +25,10 @@ aravis-port-genicam = { path = "aravis-port-genicam", version = "0.3.0" }
 aravis-port-device = { path = "aravis-port-device", version = "0.3.0" }
 aravis-port-stream = { path = "aravis-port-stream", version = "0.3.0" }
 aravis-port-fakecamera = { path = "aravis-port-fakecamera", version = "0.3.0" }
-quick-xml = "0.36"
-thiserror = "1.0"
+quick-xml = "0.42"
+thiserror = "2.0"
 log = "0.4"
 env_logger = "0.11"
-rand = "0.8"
 crc32fast = "1.4"
 bitflags = "2.6"
 
