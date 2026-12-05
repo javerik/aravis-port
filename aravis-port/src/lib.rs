@@ -44,15 +44,12 @@ pub use aravis_port_stream::{StreamConfig, StreamStatistics};
 
 pub use camera::{Camera, PacketSizeOutcome, PacketSizeSearch, StreamHandle};
 
-/// Discover cameras on the network within `timeout`. Blocks for the full duration of the
-/// broadcast round. See [`aravis_port_device::net::DiscoveryOptions`] for interface-selection
-/// control beyond the default (`0.0.0.0`, i.e. the OS default route) — `std` has no safe API to
-/// enumerate local network interfaces automatically.
+/// Discover cameras on every local network interface within `timeout`. Blocks for the full
+/// duration of the broadcast round, which listens on all interfaces at once. See
+/// [`net::interfaces`] for how the interfaces are found, and [`net::DiscoveryOptions`] to choose
+/// them yourself.
 pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
-    aravis_port_device::net::discover(&aravis_port_device::net::DiscoveryOptions {
-        timeout,
-        ..Default::default()
-    })
+    net::discover(&net::DiscoveryOptions::all_interfaces(timeout))
 }
 
 /// Re-exports covering the common case: `use aravis_port::prelude::*;`.

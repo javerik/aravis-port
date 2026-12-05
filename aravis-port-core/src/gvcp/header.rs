@@ -48,8 +48,9 @@ bitflags::bitflags! {
 pub enum Command {
     DiscoveryCmd,
     DiscoveryAck,
-    ByeCmd,
-    ByeAck,
+    /// `FORCEIP_CMD`: set a device's IP address, addressed by MAC, through a broadcast.
+    ForceIpCmd,
+    ForceIpAck,
     PacketResendCmd,
     PacketResendAck,
     ReadRegisterCmd,
@@ -64,13 +65,27 @@ pub enum Command {
     Unknown(u16),
 }
 
+#[allow(non_upper_case_globals)]
 impl Command {
+    /// `0x0004` is `FORCEIP_CMD` in GigE Vision; this name was a mistake.
+    #[deprecated(
+        since = "0.4.0",
+        note = "0x0004 is FORCEIP_CMD: use Command::ForceIpCmd"
+    )]
+    pub const ByeCmd: Command = Command::ForceIpCmd;
+    /// `0x0005` is `FORCEIP_ACK` in GigE Vision; this name was a mistake.
+    #[deprecated(
+        since = "0.4.0",
+        note = "0x0005 is FORCEIP_ACK: use Command::ForceIpAck"
+    )]
+    pub const ByeAck: Command = Command::ForceIpAck;
+
     pub const fn code(self) -> u16 {
         match self {
             Command::DiscoveryCmd => 0x0002,
             Command::DiscoveryAck => 0x0003,
-            Command::ByeCmd => 0x0004,
-            Command::ByeAck => 0x0005,
+            Command::ForceIpCmd => 0x0004,
+            Command::ForceIpAck => 0x0005,
             Command::PacketResendCmd => 0x0040,
             Command::PacketResendAck => 0x0041,
             Command::ReadRegisterCmd => 0x0080,
@@ -90,8 +105,8 @@ impl Command {
         match code {
             0x0002 => Command::DiscoveryCmd,
             0x0003 => Command::DiscoveryAck,
-            0x0004 => Command::ByeCmd,
-            0x0005 => Command::ByeAck,
+            0x0004 => Command::ForceIpCmd,
+            0x0005 => Command::ForceIpAck,
             0x0040 => Command::PacketResendCmd,
             0x0041 => Command::PacketResendAck,
             0x0080 => Command::ReadRegisterCmd,

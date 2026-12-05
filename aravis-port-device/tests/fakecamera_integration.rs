@@ -205,3 +205,46 @@ fn failed_connect_releases_control_privilege() {
         "failed connect left the device controlled"
     );
 }
+
+#[test]
+fn set_persistent_ip_stores_the_address_and_switches_to_persistent_mode() {
+    use aravis_port_core::bootstrap::ip_config;
+    use std::net::Ipv4Addr;
+
+    let camera = FakeCamera::start(FakeCameraConfig::default()).unwrap();
+    let device = Device::connect(camera.local_addr(), fast_device_config()).unwrap();
+    device
+        .set_persistent_ip(
+            Ipv4Addr::new(169, 254, 14, 105),
+            Ipv4Addr::new(255, 255, 0, 0),
+            Ipv4Addr::new(169, 254, 0, 1),
+        )
+        .unwrap();
+
+    assert_eq!(
+        camera.peek_register(offset::PERSISTENT_IP_0),
+        u32::from(Ipv4Addr::new(169, 254, 14, 105))
+    );
+    assert_eq!(
+        camera.peek_register(offset::PERSISTENT_SUBNET_0),
+        u32::from(Ipv4Addr::new(255, 255, 0, 0))
+    );
+    assert_eq!(
+        camera.peek_register(offset::PERSISTENT_GATEWAY_0),
+        u32::from(Ipv4Addr::new(169, 254, 0, 1))
+    );
+    let mode = camera.peek_register(offset::CURRENT_IP_CONFIG);
+    assert_eq!(mode, ip_config::PERSISTENT | ip_config::LLA, "{mode:#x}");
+}
+
+#[test]
+fn set_persistent_ip_is_refused_without_support() {
+    let camera = FakeCamera::start(FakeCameraConfig::default()).unwrap();
+    camera.poke_register(offset::SUPPORTED_IP_CONFIG, 0);
+    let device = Device::connect(camera.local_addr(), fast_device_config()).unwrap();
+    let ip = std::net::Ipv4Addr::new(10, 0, 0, 5);
+    assert!(device
+        .set_persistent_ip(ip, ip, std::net::Ipv4Addr::UNSPECIFIED)
+        .is_err());
+    assert_eq!(camera.peek_register(offset::PERSISTENT_IP_0), 0);
+}

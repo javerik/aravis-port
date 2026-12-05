@@ -1,9 +1,11 @@
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aravis_port_core::bootstrap::{control_channel_privilege, offset, stream_packet_size};
+use aravis_port_core::bootstrap::{
+    control_channel_privilege, ip_config, offset, stream_packet_size,
+};
 use aravis_port_core::memory::Buffer;
 use aravis_port_core::{Error, Result};
 use aravis_port_genicam::{ChunkDataAccess, FeatureInfo, GenApiTree};
@@ -272,6 +274,35 @@ impl Device {
         let result = self.conn.lock().unwrap().write_register(address, value);
         self.genicam.invalidate_cache();
         result
+    }
+
+    /// Store `ip`, `subnet_mask` and `gateway` as the device's persistent IP configuration and
+    /// switch it to persistent-IP mode (DHCP off; link-local stays the fallback), as Aravis's
+    /// `arv_gv_device_set_persistent_ip` does. Takes effect on the device's next restart; the
+    /// current address is unchanged (use [`crate::net::force_ip`] for that).
+    ///
+    /// Writes the GigE Vision bootstrap registers directly, so it works without the device's
+    /// GenICam features. An error if the device doesn't support persistent IP.
+    pub fn set_persistent_ip(
+        &self,
+        ip: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
+        gateway: Ipv4Addr,
+    ) -> Result<()> {
+        if self.read_register(offset::SUPPORTED_IP_CONFIG)? & ip_config::PERSISTENT == 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the device does not support a persistent IP address",
+            )));
+        }
+        self.write_register(offset::PERSISTENT_IP_0, u32::from(ip))?;
+        self.write_register(offset::PERSISTENT_SUBNET_0, u32::from(subnet_mask))?;
+        self.write_register(offset::PERSISTENT_GATEWAY_0, u32::from(gateway))?;
+        let mode = self.read_register(offset::CURRENT_IP_CONFIG)?;
+        self.write_register(
+            offset::CURRENT_IP_CONFIG,
+            (mode | ip_config::PERSISTENT) & !ip_config::DHCP,
+        )
     }
 
     pub fn read_memory(&self, address: u32, len: usize) -> Result<Vec<u8>> {

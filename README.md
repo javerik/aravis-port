@@ -30,6 +30,27 @@ std::thread::sleep(Duration::from_secs(5));
 camera.stop_stream(stream)?;
 ```
 
+### A camera with an IP address outside its NIC's subnet
+
+Discovery still finds such a camera: it answers by broadcast, and
+`DiscoveredDevice::is_in_interface_subnet()` is `false`. Give it an address in the
+interface's subnet with ForceIP, and optionally store that address as its persistent IP:
+
+```rust
+use aravis_port::net::force_ip;
+use std::net::Ipv4Addr;
+
+let lost = cameras.iter().find(|d| !d.is_in_interface_subnet()).unwrap();
+let mask = Ipv4Addr::new(255, 255, 0, 0);
+let fixed = force_ip(lost, Ipv4Addr::new(169, 254, 14, 105), mask, Ipv4Addr::UNSPECIFIED,
+                     Duration::from_secs(5))?;
+let camera = Camera::new(&fixed)?;
+// ForceIP lasts until the camera restarts; this keeps the address:
+camera.device().set_persistent_ip(fixed.current_ip, mask, Ipv4Addr::UNSPECIFIED)?;
+```
+
+The `force_ip` example (`aravis-port-device/examples/force_ip.rs`) does the same from the command line.
+
 ## Status
 
 All six phases of the spec are implemented and validated both against an in-process fake camera and real AT-Automation Technology C5-2040-GigE and C6-2040-GigE cameras on the network: discovery, GVCP register/memory read-write, GenICam XML fetch (including zip-compressed XML, via a from-scratch pure-Rust DEFLATE decoder) and node-tree evaluation (including the formula evaluator and masked-register bit layout), GVSP streaming with packet reassembly/resend, and the umbrella `Camera` API.
@@ -47,7 +68,7 @@ No `unsafe` appears anywhere in the workspace (`#![forbid(unsafe_code)]` in ever
 |---|---|
 | `aravis-port-core` | GVCP/GVSP packet structs, GVBS bootstrap register offsets, `MacAddress`, shared `Error`; `core::memory`: `Buffer`, buffer pool, chunk-data TLV index |
 | `aravis-port-genicam` | XML → node-tree engine, formula evaluator, register access trait |
-| `aravis-port-device` | GVCP device client, GenICam feature bridge, heartbeat, XML fetch (incl. unzip); `device::net`: UDP discovery, GVCP request/response transaction state machine |
+| `aravis-port-device` | GVCP device client, GenICam feature bridge, heartbeat, XML fetch (incl. unzip); `device::net`: interface enumeration, UDP discovery, GVCP request/response transaction state machine |
 | `aravis-port-stream` | GVSP receiver thread, packet reassembly/resend |
 | `aravis-port` | Umbrella crate — `discover()`, `Camera`, the public API |
 | `aravis-port-fakecamera` | In-process GVCP/GVSP simulator used by the test suite |
@@ -82,6 +103,7 @@ Pass `--serial` only together with `--test live_cam_integration_tests`: the othe
 
 ## Known limitations
 
-- **No local network interface enumeration.** `std` has no safe API for this, so [`aravis_port::net::discover`] requires an explicit bind address/directed-broadcast pair rather than scanning every NIC automatically.
+- **Interface enumeration without `getifaddrs`.** `std` has no safe API for it, so `aravis_port::net::interfaces` reads `/proc/net/fib_trie` and `/proc/net/route` on Linux, and runs `route.exe print -4` on Windows or `/sbin/ifconfig` on macOS/BSD. Windows addresses therefore have no interface name. If enumeration fails, `discover()` falls back to `0.0.0.0`, which reaches only the default-route network.
+- **Broadcast acks from cameras in a foreign subnet** reach a socket bound to an interface address only on some platforms (Linux and the BSDs deliver broadcasts only to wildcard- or broadcast-bound sockets). Without `SO_REUSEADDR` the crate listens with a second socket bound to `255.255.255.255` on the same port. This is verified on Linux against the C6. Windows should deliver them to the interface-bound socket; this is untested. macOS refuses the second bind, so there such a camera is found only through the `0.0.0.0` default-route round.
 - **No `SO_RCVBUF` control.** See the note in `aravis-port-device::net`'s module docs — an OS-level `sysctl` tuning concern at very high frame rates, not something this crate can address without an additional dependency.
 - **GenICam node coverage** targets the practical subset real GEV cameras use (validated against the two devices above): `Category`, `Integer`, `Float`, `Boolean`, `Enumeration`, `Command`, `StringReg`, `IntReg`/`MaskedIntReg`, `StructReg`/`StructEntry`, `String`, `FloatReg`, `Converter`, `SwissKnife`, and chunk-data ports (`Camera::read_chunk`), with `pIndex` addressing and `pIsImplemented`/`pIsAvailable` (`Camera::is_available`). Less common node kinds (`IndexNode`, `Selector` as a first-class interface) are not modeled; `Port`/generic `Register` elements resolve as inert placeholders so a document referencing them still parses.

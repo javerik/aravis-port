@@ -19,4 +19,4 @@ pub mod memory;
 pub mod zip;
 
 pub use error::{Error, Result};
-pub use mac::MacAddress;
+pub use mac::{MacAddress, ParseMacAddressError};

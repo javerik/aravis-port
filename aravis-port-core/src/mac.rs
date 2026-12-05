@@ -37,6 +37,44 @@ impl fmt::Display for MacAddress {
     }
 }
 
+/// The error of parsing a [`MacAddress`] from text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseMacAddressError(String);
+
+impl fmt::Display for ParseMacAddressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid MAC address {:?}: expected six hex octets like 02:ca:fe:af:fe:31",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseMacAddressError {}
+
+impl std::str::FromStr for MacAddress {
+    type Err = ParseMacAddressError;
+
+    /// Six hex octets separated by `:` or `-`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = || ParseMacAddressError(s.to_string());
+        let mut octets = [0u8; 6];
+        let mut parts = s.split([':', '-']);
+        for octet in &mut octets {
+            let part = parts.next().ok_or_else(err)?;
+            if part.is_empty() || part.len() > 2 {
+                return Err(err());
+            }
+            *octet = u8::from_str_radix(part, 16).map_err(|_| err())?;
+        }
+        if parts.next().is_some() {
+            return Err(err());
+        }
+        Ok(Self(octets))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +84,28 @@ mod tests {
         let mac = MacAddress::from_high_low(0x0000_70b3, 0xd5345b84);
         assert_eq!(mac.octets(), [0x70, 0xb3, 0xd5, 0x34, 0x5b, 0x84]);
         assert_eq!(mac.to_string(), "70:b3:d5:34:5b:84");
+    }
+
+    #[test]
+    fn parses_colon_and_dash_separated() {
+        let mac: MacAddress = "02:ca:fe:AF:fe:31".parse().unwrap();
+        assert_eq!(mac.octets(), [0x02, 0xca, 0xfe, 0xaf, 0xfe, 0x31]);
+        assert_eq!("02-ca-fe-af-fe-31".parse::<MacAddress>().unwrap(), mac);
+    }
+
+    #[test]
+    fn malformed_mac_is_an_error_not_a_panic() {
+        for text in [
+            "",
+            ":",
+            "02:ca:fe:af:fe",
+            "02:ca:fe:af:fe:31:00",
+            "02:ca:fe:af:fe:zz",
+            "002:ca:fe:af:fe:31",
+            "02::fe:af:fe:31",
+            "é:é:é:é:é:é",
+        ] {
+            assert!(text.parse::<MacAddress>().is_err(), "{text:?}");
+        }
     }
 }

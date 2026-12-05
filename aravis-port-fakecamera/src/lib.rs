@@ -61,9 +61,15 @@ pub struct FakeCameraConfig {
     /// The IP stream, resend and test packets are sent from. `None` uses the GVCP socket's IP,
     /// so packets come from the camera's own address.
     pub gvsp_source_ip: Option<Ipv4Addr>,
-    /// Answer discovery only from requesters in the camera's subnet under this mask (so a
-    /// camera on `10.0.0.5` with `255.255.255.0` stays silent to `192.168.1.10`). `None`, the
-    /// default, answers every requester.
+    /// The camera's subnet mask (bootstrap `CurrentSubnetMask`), and answer GVCP only from
+    /// requesters in that subnet, as a real camera can't reach others by unicast. A camera on
+    /// `10.0.0.5` with `255.255.255.0` stays silent to `192.168.1.10`, unless the discovery
+    /// command allows a broadcast ack: then it broadcasts the ack to `255.255.255.255` and the
+    /// requester's port, as the C6 does. `None`, the default, answers every requester by unicast
+    /// and reports `255.0.0.0`.
+    ///
+    /// A `FORCEIP_CMD` for the camera's MAC changes the address and mask it reports and checks
+    /// requesters against; the GVCP socket stays bound where it is.
     pub discovery_netmask: Option<Ipv4Addr>,
     /// How often a new frame is sent while acquisition is active, unless paced from the frame
     /// rate (see [`Self::pace_from_frame_rate`]).
@@ -219,6 +225,18 @@ impl FakeCamera {
                 u32::from(cfg.packet_size),
             );
         }
+        {
+            use aravis_port_core::bootstrap::{ip_config, offset};
+            let mask = cfg.discovery_netmask.unwrap_or(Ipv4Addr::new(255, 0, 0, 0));
+            bank.write_u32(offset::CURRENT_SUBNET_MASK, u32::from(mask));
+            bank.write_u32(
+                offset::SUPPORTED_IP_CONFIG,
+                ip_config::PERSISTENT | ip_config::DHCP | ip_config::LLA,
+            );
+            bank.write_u32(offset::CURRENT_IP_CONFIG, ip_config::DHCP | ip_config::LLA);
+        }
+        // Broadcast acks to requesters outside the subnet.
+        socket.set_broadcast(true)?;
 
         let shared = Arc::new(Mutex::new(SharedState {
             bank,
@@ -231,7 +249,7 @@ impl FakeCamera {
             path_mtu: cfg.path_mtu,
             test_packets: cfg.test_packets,
             resend_unavailable: cfg.resend_unavailable,
-            discovery_netmask: cfg.discovery_netmask,
+            subnet_only: cfg.discovery_netmask.is_some(),
             stream_source_ip,
             history: VecDeque::new(),
             history_len: cfg.resend_history,

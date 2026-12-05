@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use aravis_port_core::bootstrap::{offset, stream_packet_size};
 use aravis_port_core::gvcp::{
-    Command, GvcpHeader, GvcpPayload, PacketFlags, PacketResend, PacketType, ReadMemoryAck,
-    ReadMemoryCmd, ReadRegisterAck, ReadRegisterCmd, WriteMemoryAck, WriteMemoryCmd,
+    Command, ForceIpCmd, GvcpHeader, GvcpPayload, PacketFlags, PacketResend, PacketType,
+    ReadMemoryAck, ReadMemoryCmd, ReadRegisterAck, ReadRegisterCmd, WriteMemoryAck, WriteMemoryCmd,
     WriteRegisterAck, WriteRegisterCmd, HEADER_LEN,
 };
 
@@ -34,9 +34,10 @@ pub(crate) struct SharedState {
     pub path_mtu: u16,
     pub test_packets: bool,
     pub resend_unavailable: bool,
-    /// Answer discovery only from requesters in the camera's subnet under this mask; `None`
-    /// answers everyone.
-    pub discovery_netmask: Option<Ipv4Addr>,
+    /// Answer only requesters in the camera's subnet (bootstrap `CurrentIPAddress` and
+    /// `CurrentSubnetMask`); others get a broadcast ack where the command allows it, else
+    /// nothing. `false` answers everyone by unicast.
+    pub subnet_only: bool,
     /// The address stream, resend and test packets leave from.
     pub stream_source_ip: Ipv4Addr,
     /// The last frames sent, newest last, for resends.
@@ -60,17 +61,65 @@ impl SharedState {
     }
 }
 
-/// Whether a discovery request from `from` gets an answer from a camera at `own_ip`: always
-/// without a netmask, otherwise only from the same subnet (and never from IPv6).
-fn discovery_reachable(netmask: Option<Ipv4Addr>, own_ip: Ipv4Addr, from: SocketAddr) -> bool {
-    let Some(mask) = netmask else {
-        return true;
-    };
-    let SocketAddr::V4(from) = from else {
-        return false;
+/// Where the answer to a discovery or ForceIP request from `from` goes, for a camera at the
+/// bootstrap `CurrentIPAddress`/`CurrentSubnetMask`; see [`reply_target`].
+fn reply_address(state: &SharedState, from: SocketAddr, raw_flags: u8) -> Option<SocketAddr> {
+    reply_target(
+        state.subnet_only,
+        Ipv4Addr::from(state.bank.read_u32(offset::CURRENT_IP)),
+        Ipv4Addr::from(state.bank.read_u32(offset::CURRENT_SUBNET_MASK)),
+        from,
+        raw_flags,
+    )
+}
+
+/// `from` itself if a camera at `own_ip`/`mask` can reach it (no subnet restriction, or `from`
+/// in its subnet), a broadcast to `from`'s port if the request allows a broadcast ack, else
+/// nowhere. Never to IPv6 under a subnet restriction.
+fn reply_target(
+    subnet_only: bool,
+    own_ip: Ipv4Addr,
+    mask: Ipv4Addr,
+    from: SocketAddr,
+    raw_flags: u8,
+) -> Option<SocketAddr> {
+    if !subnet_only {
+        return Some(from);
+    }
+    let SocketAddr::V4(from_v4) = from else {
+        return None;
     };
     let mask = u32::from(mask);
-    u32::from(*from.ip()) & mask == u32::from(own_ip) & mask
+    if u32::from(*from_v4.ip()) & mask == u32::from(own_ip) & mask {
+        Some(from)
+    } else if raw_flags & PacketFlags::ALLOW_BROADCAST_ACK.bits() != 0 {
+        Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::BROADCAST,
+            from_v4.port(),
+        )))
+    } else {
+        None
+    }
+}
+
+/// Apply a `FORCEIP_CMD` addressed to this camera's MAC: the reported address, mask and gateway
+/// change. `0.0.0.0` (restart the IP configuration) is ignored. Returns whether it applied.
+fn apply_force_ip(state: &mut SharedState, cmd: &ForceIpCmd) -> bool {
+    let own_mac = aravis_port_core::MacAddress::from_high_low(
+        state.bank.read_u32(offset::MAC_HIGH),
+        state.bank.read_u32(offset::MAC_LOW),
+    );
+    if cmd.mac != own_mac || cmd.ip.is_unspecified() {
+        return false;
+    }
+    state.bank.write_u32(offset::CURRENT_IP, u32::from(cmd.ip));
+    state
+        .bank
+        .write_u32(offset::CURRENT_SUBNET_MASK, u32::from(cmd.subnet_mask));
+    state
+        .bank
+        .write_u32(offset::CURRENT_GATEWAY, u32::from(cmd.gateway));
+    true
 }
 
 pub(crate) fn spawn(
@@ -158,12 +207,24 @@ fn handle_packet(
 
     match header.command {
         Command::DiscoveryCmd => {
-            let own_ip = Ipv4Addr::from(state.bank.read_u32(offset::CURRENT_IP));
-            if !discovery_reachable(state.discovery_netmask, own_ip, from) {
+            let Some(to) = reply_address(&state, from, header.raw_flags) else {
+                return;
+            };
+            let ack_bytes = state.bank.discovery_ack_bytes();
+            send_ack(socket, to, Command::DiscoveryAck, header.id, &ack_bytes);
+        }
+        Command::ForceIpCmd => {
+            let Ok(cmd) = ForceIpCmd::decode(body) else {
+                return;
+            };
+            if !apply_force_ip(&mut state, &cmd) {
                 return;
             }
-            let ack_bytes = state.bank.discovery_ack_bytes();
-            send_ack(socket, from, Command::DiscoveryAck, header.id, &ack_bytes);
+            if header.raw_flags & PacketFlags::ACK_REQUIRED.bits() != 0 {
+                if let Some(to) = reply_address(&state, from, header.raw_flags) {
+                    send_ack(socket, to, Command::ForceIpAck, header.id, &[]);
+                }
+            }
         }
         Command::ReadRegisterCmd => {
             let Ok(cmd) = ReadRegisterCmd::decode(body) else {
@@ -480,14 +541,33 @@ mod tests {
     #[test]
     fn discovery_is_answered_only_within_the_subnet() {
         let own = Ipv4Addr::new(10, 0, 0, 5);
-        let from = |ip: [u8; 4]| SocketAddr::from((Ipv4Addr::from(ip), 3956));
-        let mask = Some(Ipv4Addr::new(255, 255, 255, 0));
-        assert!(discovery_reachable(mask, own, from([10, 0, 0, 9])));
-        assert!(!discovery_reachable(mask, own, from([192, 168, 1, 10])));
-        assert!(!discovery_reachable(mask, own, from([10, 0, 1, 9])));
-        assert!(discovery_reachable(None, own, from([192, 168, 1, 10])));
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let from = |ip: [u8; 4]| SocketAddr::from((Ipv4Addr::from(ip), 50000));
+        let unicast = |ip: [u8; 4]| reply_target(true, own, mask, from(ip), 0x01);
+        assert_eq!(unicast([10, 0, 0, 9]), Some(from([10, 0, 0, 9])));
+        assert_eq!(unicast([192, 168, 1, 10]), None);
+        assert_eq!(unicast([10, 0, 1, 9]), None);
+        let open = reply_target(false, own, mask, from([192, 168, 1, 10]), 0x01);
+        assert_eq!(open, Some(from([192, 168, 1, 10])));
         let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 3956));
-        assert!(!discovery_reachable(mask, own, v6));
-        assert!(discovery_reachable(None, own, v6));
+        assert_eq!(reply_target(true, own, mask, v6, 0x11), None);
+        assert_eq!(reply_target(false, own, mask, v6, 0x01), Some(v6));
+    }
+
+    /// Outside the subnet, a request that allows a broadcast ack gets one, to its own port.
+    #[test]
+    fn outside_the_subnet_a_broadcast_ack_goes_to_the_requesters_port() {
+        let own = Ipv4Addr::new(169, 253, 14, 105);
+        let mask = Ipv4Addr::new(255, 255, 0, 0);
+        let from = SocketAddr::from((Ipv4Addr::new(169, 254, 1, 1), 47607));
+        assert_eq!(
+            reply_target(true, own, mask, from, 0x11),
+            Some(SocketAddr::from((Ipv4Addr::BROADCAST, 47607)))
+        );
+        let in_subnet = SocketAddr::from((Ipv4Addr::new(169, 253, 1, 1), 47607));
+        assert_eq!(
+            reply_target(true, own, mask, in_subnet, 0x11),
+            Some(in_subnet)
+        );
     }
 }

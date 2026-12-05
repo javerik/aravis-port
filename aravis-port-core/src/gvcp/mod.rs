@@ -5,7 +5,7 @@ mod messages;
 
 pub use header::{next_packet_id, Command, GvcpHeader, PacketFlags, PacketType, HEADER_LEN};
 pub use messages::{
-    DiscoveryAck, GvcpPayload, PacketResend, PendingAck, ReadMemoryAck, ReadMemoryCmd,
+    DiscoveryAck, ForceIpCmd, GvcpPayload, PacketResend, PendingAck, ReadMemoryAck, ReadMemoryCmd,
     ReadRegisterAck, ReadRegisterCmd, WriteMemoryAck, WriteMemoryCmd, WriteRegisterAck,
     WriteRegisterCmd, GVCP_DATA_SIZE_MAX,
 };
