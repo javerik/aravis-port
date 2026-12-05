@@ -7,6 +7,11 @@ All crates in the workspace share one version.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+Discovery through every network interface, also of cameras whose IP is outside their
+interface's subnet, and ForceIP to give such a camera a new address (#7).
+
 ### Added
 
 - `net::interfaces()` and `NetworkInterface`: the local IPv4 addresses with their netmask and
@@ -27,16 +32,18 @@ All crates in the workspace share one version.
 
 ### Changed
 
+- **Breaking:** `DiscoveredDevice` has new public fields (`current_subnet_mask`,
+  `current_gateway`, `interface_addr`), so a struct literal of it no longer compiles.
+- **Breaking:** `gvcp::Command::ByeCmd`/`ByeAck` are renamed `ForceIpCmd`/`ForceIpAck`: codes
+  `0x0004`/`0x0005` are `FORCEIP` in GigE Vision. The old names remain as deprecated constants,
+  but an exhaustive `match` on `Command` must name the new variants.
+- **Breaking:** minimum supported Rust version is 1.86 (was 1.82), required by quick-xml 0.42.
 - `aravis_port::discover()` discovers through every local interface, as Aravis does, not only
   the network of the default route. A camera on a second NIC no longer needs an explicit bind
   address.
 - `net::discover` listens on all bind addresses concurrently, so a round takes about one
   `timeout` instead of one per address. A bind address that fails is logged and skipped; the
   round fails only if every address fails.
-- **Breaking:** `DiscoveredDevice` has new public fields (see Added).
-- **Breaking:** `gvcp::Command::ByeCmd`/`ByeAck` are renamed `ForceIpCmd`/`ForceIpAck`: codes
-  `0x0004`/`0x0005` are `FORCEIP` in GigE Vision. The old names remain as deprecated constants.
-- Minimum supported Rust version is 1.86 (was 1.82), required by quick-xml 0.42.
 - Dependencies: `quick-xml` 0.36 → 0.42, `thiserror` 1 → 2. `aravis-port-fakecamera` no longer
   depends on `rand`, which it never used.
 - CI: `actions/checkout` v4 → v7.
@@ -187,7 +194,8 @@ First release of the umbrella crate `aravis-port` and of `aravis-port-device` an
 Initial release of `aravis-port-core`, `aravis-port-genicam`, `aravis-port-stream`,
 `aravis-port-memory` and `aravis-port-net`.
 
-[Unreleased]: https://github.com/javerik/aravis-port/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/javerik/aravis-port/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/javerik/aravis-port/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/javerik/aravis-port/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/javerik/aravis-port/compare/7293f66...v0.2.0
 [0.1.0]: https://github.com/javerik/aravis-port/commit/7293f66
