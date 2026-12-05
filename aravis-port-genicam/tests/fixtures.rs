@@ -581,6 +581,23 @@ fn is_locked_follows_its_predicate() {
 }
 
 #[test]
+fn swiss_knife_formula_with_escaped_operators_evaluates() {
+    // Vendor XML has to escape `<`, `>` and `&` in formulas.
+    let xml = r#"<RegisterDescription>
+      <Integer Name="A"><Value>3</Value></Integer>
+      <Integer Name="B"><Value>5</Value></Integer>
+      <IntSwissKnife Name="Check">
+        <pVariable Name="A">A</pVariable>
+        <pVariable Name="B">B</pVariable>
+        <Formula>((A &lt; B) &amp;&amp; (B &gt; 4)) ? A &amp; 1 : 7</Formula>
+      </IntSwissKnife>
+    </RegisterDescription>"#;
+    let tree = GenApiTree::parse(xml).unwrap();
+    let mut io = MemoryRegisterAccess::new(4);
+    assert_eq!(tree.get_integer(&mut io, "Check").unwrap(), 1);
+}
+
+#[test]
 fn a_dangling_lock_or_bound_pointer_does_not_fail_the_document() {
     let xml = r#"<RegisterDescription>
       <Float Name="F">
