@@ -7,6 +7,20 @@ All crates in the workspace share one version.
 
 ## [Unreleased]
 
+### Changed
+
+- Minimum supported Rust version is 1.86 (was 1.82), required by quick-xml 0.42.
+- Dependencies: `quick-xml` 0.36 → 0.42, `thiserror` 1 → 2. `aravis-port-fakecamera` no longer
+  depends on `rand`, which it never used.
+- CI: `actions/checkout` v4 → v7.
+
+### Fixed
+
+- GenICam XML: entity and character references (`&lt;`, `&amp;`, `&#60;`, ...) are resolved
+  under quick-xml 0.42, which reports them separately from the text around them, and the
+  whitespace around them is kept (`A &lt; B` stays `A < B`). An unknown entity or an invalid
+  character reference is now an error instead of being dropped.
+
 ## [0.3.0] - 2026-12-02
 
 Streaming fixes for late, duplicate and resent packets (rustcamserve#144, rustcamserve#148),
