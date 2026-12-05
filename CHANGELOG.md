@@ -7,8 +7,35 @@ All crates in the workspace share one version.
 
 ## [Unreleased]
 
+### Added
+
+- `net::interfaces()` and `NetworkInterface`: the local IPv4 addresses with their netmask and
+  broadcast address, without `unsafe` or new dependencies. Linux reads `/proc/net/fib_trie` and
+  `/proc/net/route`; Windows parses `route.exe print -4` and macOS/BSD parse `/sbin/ifconfig`.
+- `DiscoveryOptions::all_interfaces(timeout)`: discover through every local interface, falling back
+  to `0.0.0.0` if they can't be listed.
+- `net::force_ip` (GVCP `FORCEIP_CMD`, `gvcp::ForceIpCmd`): give a camera found by discovery a new
+  address, also when it's outside its interface's subnet; the camera is rediscovered until it
+  reports the address. `Device::set_persistent_ip` stores the address across restarts. Example:
+  `force_ip`.
+- `DiscoveredDevice::{current_subnet_mask, current_gateway, interface_addr}` and
+  `is_in_interface_subnet()`; `DiscoveryAck`/`BootstrapView::{current_subnet_mask,
+  current_gateway}`; `MacAddress: FromStr`.
+- Fake camera: answers discovery from outside its subnet with a broadcast ack when the command
+  allows it, handles `FORCEIP_CMD`, and reports `CurrentSubnetMask` and the IP-configuration
+  registers.
+
 ### Changed
 
+- `aravis_port::discover()` discovers through every local interface, as Aravis does, not only
+  the network of the default route. A camera on a second NIC no longer needs an explicit bind
+  address.
+- `net::discover` listens on all bind addresses concurrently, so a round takes about one
+  `timeout` instead of one per address. A bind address that fails is logged and skipped; the
+  round fails only if every address fails.
+- **Breaking:** `DiscoveredDevice` has new public fields (see Added).
+- **Breaking:** `gvcp::Command::ByeCmd`/`ByeAck` are renamed `ForceIpCmd`/`ForceIpAck`: codes
+  `0x0004`/`0x0005` are `FORCEIP` in GigE Vision. The old names remain as deprecated constants.
 - Minimum supported Rust version is 1.86 (was 1.82), required by quick-xml 0.42.
 - Dependencies: `quick-xml` 0.36 → 0.42, `thiserror` 1 → 2. `aravis-port-fakecamera` no longer
   depends on `rand`, which it never used.
@@ -16,6 +43,10 @@ All crates in the workspace share one version.
 
 ### Fixed
 
+- Discovery finds a camera whose IP is outside its interface's subnet. Such a camera answers
+  only with a broadcast ack, which a socket bound to the interface address never received on
+  Linux; a second socket bound to `255.255.255.255` on the same port now does (verified against
+  a C6 at 169.253.14.105/16 on a 169.254.1.1/16 NIC).
 - GenICam XML: entity and character references (`&lt;`, `&amp;`, `&#60;`, ...) are resolved
   under quick-xml 0.42, which reports them separately from the text around them, and the
   whitespace around them is kept (`A &lt; B` stays `A < B`). An unknown entity or an invalid

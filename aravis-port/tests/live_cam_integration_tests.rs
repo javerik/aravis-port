@@ -10,6 +10,8 @@
 //!     [--bind <local-ip>] [--broadcast <directed-broadcast-ip>] [--list]
 //! ```
 //!
+//! The camera is discovered through every local interface unless `--bind` names one.
+//!
 //! Tests run strictly sequentially (the camera grants exclusive control to one client at a time),
 //! each on its own freshly connected `Camera`. Every feature a test writes is restored before the
 //! test's result is reported.
@@ -792,9 +794,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let opts = DiscoveryOptions {
-        bind_addrs: vec![(args.bind.unwrap_or(Ipv4Addr::UNSPECIFIED), args.broadcast)],
-        timeout: DISCOVERY_TIMEOUT,
+    let opts = match args.bind {
+        Some(bind) => DiscoveryOptions {
+            bind_addrs: vec![(bind, args.broadcast)],
+            timeout: DISCOVERY_TIMEOUT,
+        },
+        None => DiscoveryOptions::all_interfaces(DISCOVERY_TIMEOUT),
     };
     let found = match discover(&opts) {
         Ok(found) => found,

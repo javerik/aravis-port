@@ -120,6 +120,14 @@ impl<'a> BootstrapView<'a> {
         std::net::Ipv4Addr::from(self.u32_at(offset::CURRENT_IP))
     }
 
+    pub fn current_subnet_mask(&self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.u32_at(offset::CURRENT_SUBNET_MASK))
+    }
+
+    pub fn current_gateway(&self) -> std::net::Ipv4Addr {
+        std::net::Ipv4Addr::from(self.u32_at(offset::CURRENT_GATEWAY))
+    }
+
     pub fn manufacturer(&self) -> String {
         self.str_at(offset::MANUFACTURER_NAME, offset::MANUFACTURER_NAME_LEN)
     }

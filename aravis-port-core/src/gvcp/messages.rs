@@ -283,6 +283,50 @@ impl PacketResend {
     }
 }
 
+/// The `FORCEIP_CMD` payload: the device with MAC `mac` takes `ip`, `subnet_mask` and `gateway`
+/// as its current (not persistent) configuration. It is sent as a broadcast, so it reaches a
+/// device whose address isn't reachable by unicast. An `ip` of `0.0.0.0` asks the device to
+/// restart its IP configuration (persistent, DHCP, then link-local) instead.
+///
+/// 56 bytes: the MAC at offset 2, the address at 20, the mask at 36 and the gateway at 52, each
+/// in the low bytes of a 16-byte field (as in Aravis's `arv_gvcp_packet_new_force_ip_cmd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForceIpCmd {
+    pub mac: MacAddress,
+    pub ip: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+}
+
+impl ForceIpCmd {
+    pub const SIZE: usize = 56;
+}
+
+impl GvcpPayload for ForceIpCmd {
+    const ACK_COMMAND: Command = Command::ForceIpAck;
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; Self::SIZE];
+        buf[2..8].copy_from_slice(&self.mac.octets());
+        buf[20..24].copy_from_slice(&self.ip.octets());
+        buf[36..40].copy_from_slice(&self.subnet_mask.octets());
+        buf[52..56].copy_from_slice(&self.gateway.octets());
+        buf
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        require_len(bytes, Self::SIZE)?;
+        let ip_at =
+            |at: usize| Ipv4Addr::new(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]);
+        let mut mac = [0u8; 6];
+        mac.copy_from_slice(&bytes[2..8]);
+        Ok(Self {
+            mac: MacAddress::new(mac),
+            ip: ip_at(20),
+            subnet_mask: ip_at(36),
+            gateway: ip_at(52),
+        })
+    }
+}
+
 /// The 248-byte bootstrap-register mirror carried in a `DISCOVERY_ACK` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryAck(pub [u8; offset::DISCOVERY_DATA_SIZE]);
@@ -315,6 +359,14 @@ impl DiscoveryAck {
     pub fn current_ip(&self) -> Ipv4Addr {
         self.view().current_ip()
     }
+
+    pub fn current_subnet_mask(&self) -> Ipv4Addr {
+        self.view().current_subnet_mask()
+    }
+
+    pub fn current_gateway(&self) -> Ipv4Addr {
+        self.view().current_gateway()
+    }
 }
 
 impl GvcpPayload for DiscoveryAck {
@@ -333,6 +385,36 @@ impl GvcpPayload for DiscoveryAck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_ip_round_trip_and_layout() {
+        let cmd = ForceIpCmd {
+            mac: MacAddress::new([0x02, 0xca, 0xfe, 0xaf, 0xfe, 0x31]),
+            ip: Ipv4Addr::new(169, 254, 14, 105),
+            subnet_mask: Ipv4Addr::new(255, 255, 0, 0),
+            gateway: Ipv4Addr::UNSPECIFIED,
+        };
+        let bytes = cmd.encode();
+        assert_eq!(bytes.len(), ForceIpCmd::SIZE);
+        assert_eq!(&bytes[2..8], &[0x02, 0xca, 0xfe, 0xaf, 0xfe, 0x31]);
+        assert_eq!(&bytes[20..24], &[169, 254, 14, 105]);
+        assert_eq!(&bytes[36..40], &[255, 255, 0, 0]);
+        assert_eq!(ForceIpCmd::decode(&bytes).unwrap(), cmd);
+    }
+
+    #[test]
+    fn truncated_force_ip_is_an_error_not_a_panic() {
+        let bytes = ForceIpCmd {
+            mac: MacAddress::new([1, 2, 3, 4, 5, 6]),
+            ip: Ipv4Addr::LOCALHOST,
+            subnet_mask: Ipv4Addr::BROADCAST,
+            gateway: Ipv4Addr::UNSPECIFIED,
+        }
+        .encode();
+        for len in 0..ForceIpCmd::SIZE {
+            assert!(ForceIpCmd::decode(&bytes[..len]).is_err());
+        }
+    }
 
     #[test]
     fn read_register_round_trip() {
